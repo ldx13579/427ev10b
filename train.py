@@ -11,20 +11,32 @@ import numpy as np
 from configs.config import Config
 from models.convlstm import ConvLSTMModel
 from models.c3d import C3DModel
+from models.differential_attention import DifferentialAttentionModel
 from data.ucf101_dataset import UCF101DataModule
+from data.hmdb51_dataset import HMDB51DataModule
 from utils.utils import AverageMeter, accuracy, save_checkpoint, load_checkpoint, set_seed
 
 
+DATASET_INFO = {
+    'ucf101': {'num_classes': 101, 'name': 'UCF-101'},
+    'hmdb51': {'num_classes': 51, 'name': 'HMDB-51'}
+}
+
+
 def parse_args():
-    parser = argparse.ArgumentParser(description='Train ConvLSTM or C3D for UCF101')
-    parser.add_argument('--model', type=str, default='convlstm', choices=['convlstm', 'c3d'],
-                        help='Model to train: convlstm or c3d')
+    parser = argparse.ArgumentParser(description='Train video action recognition models')
+    parser.add_argument('--model', type=str, default='diff_attn', 
+                        choices=['convlstm', 'c3d', 'diff_attn'],
+                        help='Model to train: convlstm, c3d, or diff_attn')
+    parser.add_argument('--dataset', type=str, default='ucf101',
+                        choices=['ucf101', 'hmdb51'],
+                        help='Dataset to use: ucf101 or hmdb51')
     parser.add_argument('--data_dir', type=str, required=True,
-                        help='Directory containing UCF101 video files')
+                        help='Directory containing video files')
     parser.add_argument('--annotation_dir', type=str, required=True,
-                        help='Directory containing UCF101 annotation files')
+                        help='Directory containing annotation files')
     parser.add_argument('--split_id', type=int, default=1,
-                        help='UCF101 split ID (1, 2, or 3)')
+                        help='Split ID (1, 2, or 3 for UCF101; 1, 2, 3 for HMDB51)')
     parser.add_argument('--epochs', type=int, default=None,
                         help='Number of epochs to train')
     parser.add_argument('--batch_size', type=int, default=None,
@@ -55,6 +67,17 @@ def parse_args():
                         help='Checkpoint save frequency (in epochs)')
     parser.add_argument('--seed', type=int, default=42,
                         help='Random seed')
+    
+    parser.add_argument('--no_ctr', action='store_true',
+                        help='Disable Channel Temporal Reorganization module')
+    parser.add_argument('--ctr_num_groups', type=int, default=4,
+                        help='Number of groups for CTR module')
+    parser.add_argument('--num_heads', type=int, default=8,
+                        help='Number of attention heads')
+    parser.add_argument('--num_diff_blocks', type=int, default=3,
+                        help='Number of differential attention blocks')
+    parser.add_argument('--base_channels', type=int, default=64,
+                        help='Base channels for the model')
     
     return parser.parse_args()
 
@@ -203,6 +226,79 @@ def get_current_lr(optimizer):
     return 0.0
 
 
+def get_model(args, num_classes):
+    if args.model == 'convlstm':
+        from configs.config import Config
+        config = Config()
+        model = ConvLSTMModel(
+            input_dim=3,
+            hidden_dim=config.hidden_dim,
+            kernel_size=tuple(config.kernel_size),
+            num_layers=config.num_layers,
+            num_classes=num_classes,
+            dropout=config.dropout
+        )
+    elif args.model == 'c3d':
+        model = C3DModel(
+            num_classes=num_classes,
+            dropout=0.5
+        )
+    elif args.model == 'diff_attn':
+        model = DifferentialAttentionModel(
+            in_channels=3,
+            base_channels=args.base_channels,
+            num_classes=num_classes,
+            num_heads=args.num_heads,
+            num_diff_blocks=args.num_diff_blocks,
+            dropout=0.5,
+            use_ctr=not args.no_ctr,
+            ctr_num_groups=args.ctr_num_groups
+        )
+    else:
+        raise ValueError(f"Unknown model: {args.model}")
+    
+    return model
+
+
+def get_data_module(args):
+    if args.dataset == 'ucf101':
+        mode = '3d' if args.model == 'c3d' else 'conv'
+        data_module = UCF101DataModule(
+            root_dir=args.data_dir,
+            annotation_path=args.annotation_dir,
+            split_id=args.split_id,
+            clip_len=args.clip_len,
+            frame_interval=args.frame_interval,
+            image_size=(args.image_size, args.image_size),
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+            mode=mode,
+            val_split=args.val_split,
+            val_drop_last=True,
+            seed=args.seed
+        )
+    elif args.dataset == 'hmdb51':
+        mode = '3d' if args.model == 'c3d' else 'conv'
+        data_module = HMDB51DataModule(
+            root_dir=args.data_dir,
+            annotation_path=args.annotation_dir,
+            split_id=args.split_id,
+            clip_len=args.clip_len,
+            frame_interval=args.frame_interval,
+            image_size=(args.image_size, args.image_size),
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+            mode=mode,
+            val_split=args.val_split,
+            val_drop_last=True,
+            seed=args.seed
+        )
+    else:
+        raise ValueError(f"Unknown dataset: {args.dataset}")
+    
+    return data_module
+
+
 def main():
     args = parse_args()
     config = Config()
@@ -210,6 +306,9 @@ def main():
     if args.seed is not None:
         set_seed(args.seed)
         print(f'Random seed set to: {args.seed}')
+    
+    dataset_info = DATASET_INFO[args.dataset]
+    num_classes = dataset_info['num_classes']
     
     config.model = args.model
     config.data_dir = args.data_dir
@@ -223,6 +322,7 @@ def main():
     config.eval_freq = args.eval_freq
     config.save_freq = args.save_freq
     config.val_split = args.val_split
+    config.num_classes = num_classes
     
     if args.epochs is not None:
         config.epochs = args.epochs
@@ -237,21 +337,26 @@ def main():
     os.makedirs(args.save_dir, exist_ok=True)
     os.makedirs(args.log_dir, exist_ok=True)
     
-    mode = '3d' if args.model == 'c3d' else 'conv'
-    data_module = UCF101DataModule(
-        root_dir=config.data_dir,
-        annotation_path=config.annotation_dir,
-        split_id=config.split_id,
-        clip_len=config.clip_len,
-        frame_interval=config.frame_interval,
-        image_size=(config.image_size, config.image_size),
-        batch_size=config.batch_size,
-        num_workers=config.num_workers,
-        mode=mode,
-        val_split=config.val_split,
-        val_drop_last=config.val_drop_last,
-        seed=args.seed
-    )
+    print(f'\n' + '='*60)
+    print(f'Training Configuration')
+    print('='*60)
+    print(f'  Dataset: {dataset_info["name"]} ({num_classes} classes)')
+    print(f'  Model: {args.model}')
+    if args.model == 'diff_attn':
+        print(f'  - Base Channels: {args.base_channels}')
+        print(f'  - Attention Heads: {args.num_heads}')
+        print(f'  - Diff Blocks: {args.num_diff_blocks}')
+        print(f'  - CTR Module: {"Disabled" if args.no_ctr else "Enabled"}')
+        if not args.no_ctr:
+            print(f'  - CTR Groups: {args.ctr_num_groups}')
+    print(f'  Epochs: {config.epochs}')
+    print(f'  Batch Size: {config.batch_size}')
+    print(f'  Learning Rate: {config.lr}')
+    print(f'  Clip Length: {args.clip_len}')
+    print(f'  Image Size: {args.image_size}')
+    print('='*60)
+    
+    data_module = get_data_module(args)
     data_module.setup()
     
     train_loader = data_module.train_dataloader()
@@ -260,26 +365,17 @@ def main():
     
     print(f'\nData Loaders:')
     print(f'  Train batches: {len(train_loader)} (drop_last=True)')
-    print(f'  Val batches: {len(val_loader)} (drop_last={config.val_drop_last})')
+    print(f'  Val batches: {len(val_loader)} (drop_last=True)')
     print(f'  Test batches: {len(test_loader)} (drop_last=False)')
     
-    if args.model == 'convlstm':
-        model = ConvLSTMModel(
-            input_dim=3,
-            hidden_dim=config.hidden_dim,
-            kernel_size=tuple(config.kernel_size),
-            num_layers=config.num_layers,
-            num_classes=config.num_classes,
-            dropout=config.dropout
-        )
-    else:
-        model = C3DModel(
-            num_classes=config.num_classes,
-            dropout=config.dropout
-        )
-    
+    model = get_model(args, num_classes)
     model = model.to(device)
-    print(f'\nModel Parameters: {sum(p.numel() for p in model.parameters())}')
+    
+    num_params = sum(p.numel() for p in model.parameters())
+    num_trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f'\nModel Parameters:')
+    print(f'  Total: {num_params:,}')
+    print(f'  Trainable: {num_trainable_params:,}')
     
     criterion = nn.CrossEntropyLoss()
     
@@ -325,13 +421,11 @@ def main():
         else:
             print(f'No checkpoint found at {args.resume}')
     
-    writer = SummaryWriter(os.path.join(args.log_dir, args.model))
+    experiment_name = f'{args.dataset}_{args.model}'
+    writer = SummaryWriter(os.path.join(args.log_dir, experiment_name))
     
     print(f'\n' + '='*60)
     print(f'Starting training for {config.epochs} epochs...')
-    print(f'  Model: {args.model}')
-    print(f'  Initial learning rate: {config.lr}')
-    print(f'  Batch size: {config.batch_size}')
     print(f'  Scheduler milestones: {config.lr_steps}')
     print(f'  Scheduler gamma: {config.lr_gamma}')
     if scheduler_resumed:
@@ -368,14 +462,18 @@ def main():
                     'train_top1': train_top1,
                     'val_loss': val_loss,
                     'val_top1': val_top1,
+                    'dataset': args.dataset,
+                    'model_type': args.model,
                     'config': {
                         'lr': config.lr,
                         'lr_steps': config.lr_steps,
                         'lr_gamma': config.lr_gamma,
                         'batch_size': config.batch_size,
                         'epochs': config.epochs,
+                        'clip_len': args.clip_len,
+                        'image_size': args.image_size,
                     }
-                }, is_best, args.save_dir, prefix=args.model)
+                }, is_best, args.save_dir, prefix=experiment_name)
     
     writer.close()
     print(f'\n' + '='*60)
@@ -392,11 +490,30 @@ def main():
     print(f'\n' + '='*60)
     print('FINAL TEST SET PERFORMANCE')
     print('='*60)
+    print(f'  Dataset: {dataset_info["name"]}')
+    print(f'  Model: {args.model}')
     print(f'  Test Loss: {test_loss:.4f}')
     print(f'  Test Top-1 Accuracy: {test_top1:.2f}%')
     print(f'  Test Top-5 Accuracy: {test_top5:.2f}%')
     print(f'  Test Overall Accuracy: {test_overall:.2f}%')
     print('='*60)
+    
+    results = {
+        'dataset': args.dataset,
+        'model': args.model,
+        'test_loss': test_loss,
+        'test_top1': test_top1,
+        'test_top5': test_top5,
+        'best_val_top1': best_top1,
+        'num_parameters': num_params,
+        'num_trainable_parameters': num_trainable_params,
+    }
+    
+    results_path = os.path.join(args.save_dir, f'{experiment_name}_results.json')
+    import json
+    with open(results_path, 'w') as f:
+        json.dump(results, f, indent=2)
+    print(f'\nResults saved to: {results_path}')
 
 
 if __name__ == '__main__':

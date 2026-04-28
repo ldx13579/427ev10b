@@ -37,3 +37,7 @@ class Config:
     split_id = 1
     
     seed = 42
+    annotation_dir = ''
+    split_id = 1
+    
+    seed = 42

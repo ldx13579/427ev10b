@@ -10,7 +10,10 @@ class ConvLSTMCell(nn.Module):
         self.hidden_dim = hidden_dim
 
         self.kernel_size = kernel_size
-        self.padding = kernel_size // 2
+        if isinstance(kernel_size, tuple):
+            self.padding = tuple(k // 2 for k in kernel_size)
+        else:
+            self.padding = kernel_size // 2
         self.bias = bias
 
         self.conv = nn.Conv2d(
