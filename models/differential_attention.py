@@ -384,23 +384,19 @@ class DifferentialAttentionModel(nn.Module):
         x = self.mstc(x)
         
         B, C, T, H, W = x.shape
-        x_spatial = x.permute(0, 2, 1, 3, 4).contiguous().view(B * T, C, H, W)
+        x = x.permute(0, 2, 1, 3, 4).contiguous()
         
         for diff_block in self.diff_blocks:
-            x_current = x_spatial[T:] if T > 1 else x_spatial
-            x_prev = x_spatial[:-T] if T > 1 else x_spatial
-            
-            if T > 1:
-                x_new = []
-                for t in range(T):
-                    if t == 0:
-                        x_t, _ = diff_block(x_spatial[t::T], x_spatial[t::T])
-                    else:
-                        x_t, _ = diff_block(x_spatial[t::T], x_spatial[(t-1)::T])
-                    x_new.append(x_t)
-                x_spatial = torch.cat(x_new, dim=0)
+            x_processed = []
+            for t in range(T):
+                if t == 0:
+                    x_t, _ = diff_block(x[:, t], x[:, t])
+                else:
+                    x_t, _ = diff_block(x[:, t], x[:, t-1])
+                x_processed.append(x_t)
+            x = torch.stack(x_processed, dim=1)
         
-        x = x_spatial.view(B, T, C, H, W).permute(0, 2, 1, 3, 4)
+        x = x.permute(0, 2, 1, 3, 4)
         
         x = self.avg_pool(x)
         x = x.view(x.size(0), -1)
@@ -425,6 +421,21 @@ class DifferentialAttentionModel(nn.Module):
             x = self.ctr(x)
         
         x = self.mstc(x)
+        
+        B, C, T, H, W = x.shape
+        x = x.permute(0, 2, 1, 3, 4).contiguous()
+        
+        for diff_block in self.diff_blocks:
+            x_processed = []
+            for t in range(T):
+                if t == 0:
+                    x_t, _ = diff_block(x[:, t], x[:, t])
+                else:
+                    x_t, _ = diff_block(x[:, t], x[:, t-1])
+                x_processed.append(x_t)
+            x = torch.stack(x_processed, dim=1)
+        
+        x = x.permute(0, 2, 1, 3, 4)
         
         x = self.avg_pool(x)
         x = x.view(x.size(0), -1)

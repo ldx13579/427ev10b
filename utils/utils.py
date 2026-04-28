@@ -2,6 +2,38 @@ import os
 import shutil
 import torch
 import numpy as np
+import logging
+import json
+import hashlib
+from datetime import datetime
+
+
+def setup_logger(name, log_file=None, level=logging.INFO):
+    logger = logging.getLogger(name)
+    logger.setLevel(level)
+    
+    if logger.handlers:
+        return logger
+    
+    formatter = logging.Formatter(
+        '%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S'
+    )
+    
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+    logger.addHandler(console_handler)
+    
+    if log_file:
+        os.makedirs(os.path.dirname(log_file), exist_ok=True)
+        file_handler = logging.FileHandler(log_file)
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
+    
+    return logger
+
+
+data_logger = setup_logger('data_loader')
 
 
 class AverageMeter:
@@ -141,3 +173,60 @@ class EarlyStopping:
                 self.early_stop = True
         
         return self.early_stop
+
+
+def generate_cache_key(*args, **kwargs):
+    key_parts = list(args) + [str(kwargs)]
+    key_string = '_'.join(str(p) for p in key_parts)
+    return hashlib.md5(key_string.encode()).hexdigest()[:16]
+
+
+def load_video_cache(cache_dir, cache_key):
+    if not os.path.exists(cache_dir):
+        return None
+    
+    cache_file = os.path.join(cache_dir, f'{cache_key}.json')
+    if not os.path.exists(cache_file):
+        return None
+    
+    try:
+        with open(cache_file, 'r', encoding='utf-8') as f:
+            cache_data = json.load(f)
+        
+        data_logger.info(f"Loaded video cache from {cache_file}")
+        return cache_data
+    except Exception as e:
+        data_logger.warning(f"Failed to load cache from {cache_file}: {e}")
+        return None
+
+
+def save_video_cache(cache_dir, cache_key, cache_data):
+    if not os.path.exists(cache_dir):
+        os.makedirs(cache_dir, exist_ok=True)
+    
+    cache_file = os.path.join(cache_dir, f'{cache_key}.json')
+    
+    try:
+        cache_data['_timestamp'] = datetime.now().isoformat()
+        
+        with open(cache_file, 'w', encoding='utf-8') as f:
+            json.dump(cache_data, f, indent=2, ensure_ascii=False)
+        
+        data_logger.info(f"Saved video cache to {cache_file}")
+        return True
+    except Exception as e:
+        data_logger.warning(f"Failed to save cache to {cache_file}: {e}")
+        return False
+
+
+def clear_video_cache(cache_dir, cache_key=None):
+    if cache_key:
+        cache_file = os.path.join(cache_dir, f'{cache_key}.json')
+        if os.path.exists(cache_file):
+            os.remove(cache_file)
+            data_logger.info(f"Cleared cache: {cache_file}")
+    else:
+        if os.path.exists(cache_dir):
+            import shutil
+            shutil.rmtree(cache_dir)
+            data_logger.info(f"Cleared all cache in: {cache_dir}")

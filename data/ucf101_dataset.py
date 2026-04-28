@@ -8,6 +8,13 @@ from typing import List, Tuple, Optional, Dict
 import random
 from collections import defaultdict
 
+from utils.utils import (
+    data_logger, 
+    generate_cache_key, 
+    load_video_cache, 
+    save_video_cache
+)
+
 
 class VideoDecodeError(Exception):
     pass
@@ -25,7 +32,9 @@ class UCF101Dataset(Dataset):
         image_size: Tuple[int, int] = (112, 112),
         transform: Optional[transforms.Compose] = None,
         mode: str = 'conv',
-        strict_decode: bool = True
+        strict_decode: bool = True,
+        cache_dir: Optional[str] = None,
+        use_cache: bool = True
     ):
         self.root_dir = root_dir
         self.annotation_path = annotation_path
@@ -37,6 +46,8 @@ class UCF101Dataset(Dataset):
         self.transform = transform
         self.mode = mode
         self.strict_decode = strict_decode
+        self.cache_dir = cache_dir
+        self.use_cache = use_cache
 
         self.class_to_idx = self._load_class_indices()
         self.video_list = self._load_video_list()
@@ -82,29 +93,95 @@ class UCF101Dataset(Dataset):
 
         return video_list
 
+    def _get_cache_key(self):
+        return generate_cache_key(
+            'ucf101',
+            self.split,
+            self.split_id,
+            self.clip_len,
+            self.frame_interval,
+            hash(self.root_dir)
+        )
+
     def _build_valid_indices(self):
-        print(f'Checking video files for {self.split} split...')
-        self.valid_indices = []
-        invalid_count = 0
+        data_logger.info(f'Checking video files for UCF101 {self.split} split...')
         
-        for idx, (video_path, _) in enumerate(self.video_list):
-            full_path = os.path.join(self.root_dir, video_path)
-            if os.path.exists(full_path):
-                cap = cv2.VideoCapture(full_path)
-                if cap.isOpened():
-                    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                    if total_frames >= self.clip_len:
+        cache_loaded = False
+        if self.use_cache and self.cache_dir:
+            cache_key = self._get_cache_key()
+            cache_data = load_video_cache(self.cache_dir, cache_key)
+            
+            if cache_data is not None:
+                valid_paths = set(cache_data.get('valid_video_paths', []))
+                invalid_count = cache_data.get('invalid_count', 0)
+                
+                self.valid_indices = []
+                for idx, (video_path, _) in enumerate(self.video_list):
+                    if video_path in valid_paths:
                         self.valid_indices.append(idx)
-                    else:
+                
+                data_logger.info(
+                    f'  Loaded from cache: Valid videos: {len(self.valid_indices)}, '
+                    f'Invalid/Missing videos: {invalid_count}'
+                )
+                cache_loaded = True
+        
+        if not cache_loaded:
+            self.valid_indices = []
+            invalid_count = 0
+            valid_video_paths = []
+            
+            total_videos = len(self.video_list)
+            
+            for idx, (video_path, _) in enumerate(self.video_list):
+                full_path = os.path.join(self.root_dir, video_path)
+                
+                if idx % 100 == 0:
+                    data_logger.debug(f'  Checking video {idx + 1}/{total_videos}: {video_path}')
+                
+                if os.path.exists(full_path):
+                    try:
+                        cap = cv2.VideoCapture(full_path)
+                        if cap.isOpened():
+                            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                            if total_frames >= self.clip_len * self.frame_interval:
+                                self.valid_indices.append(idx)
+                                valid_video_paths.append(video_path)
+                            else:
+                                invalid_count += 1
+                                data_logger.warning(
+                                    f'  Video too short: {video_path} '
+                                    f'(has {total_frames} frames, needs {self.clip_len * self.frame_interval})'
+                                )
+                            cap.release()
+                        else:
+                            invalid_count += 1
+                            data_logger.warning(f'  Cannot open video: {video_path}')
+                    except Exception as e:
                         invalid_count += 1
-                    cap.release()
+                        data_logger.warning(f'  Error checking video {video_path}: {e}')
                 else:
                     invalid_count += 1
-            else:
-                invalid_count += 1
-        
-        print(f'  Valid videos: {len(self.valid_indices)}')
-        print(f'  Invalid/Missing videos: {invalid_count}')
+                    data_logger.warning(f'  Video not found: {full_path}')
+            
+            data_logger.info(
+                f'  Valid videos: {len(self.valid_indices)}'
+            )
+            data_logger.info(
+                f'  Invalid/Missing videos: {invalid_count}'
+            )
+            
+            if self.use_cache and self.cache_dir:
+                cache_data = {
+                    'valid_video_paths': valid_video_paths,
+                    'invalid_count': invalid_count,
+                    'total_videos': total_videos,
+                    'clip_len': self.clip_len,
+                    'frame_interval': self.frame_interval,
+                    'split': self.split,
+                    'split_id': self.split_id
+                }
+                save_video_cache(self.cache_dir, self._get_cache_key(), cache_data)
 
     def _get_default_transform(self) -> transforms.Compose:
         if self.split == 'train':
@@ -138,7 +215,7 @@ class UCF101Dataset(Dataset):
             if self.strict_decode:
                 raise VideoDecodeError(f"Cannot open video: {video_path}")
             else:
-                print(f"Warning: Cannot open video {video_path}, returning zeros")
+                data_logger.warning(f"Cannot open video {video_path}, returning zeros")
                 return np.zeros((self.clip_len, self.image_size[0], self.image_size[1], 3), dtype=np.uint8)
 
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -211,7 +288,15 @@ class UCF101Dataset(Dataset):
         try:
             frames = self._load_video_frames(full_video_path)
         except VideoDecodeError as e:
+            data_logger.error(
+                f"Video decode error at index {idx} ({video_path}): {e}"
+            )
             raise RuntimeError(f"Video decode error at index {idx} ({video_path}): {e}")
+        except Exception as e:
+            data_logger.error(
+                f"Unexpected error loading video at index {idx} ({video_path}): {e}"
+            )
+            raise
         
         if self.transform:
             transformed_frames = []
@@ -230,11 +315,12 @@ class UCF101Dataset(Dataset):
 
 
 class RobustBatchSampler(Sampler):
-    def __init__(self, dataset, batch_size, shuffle=True, drop_last=True):
+    def __init__(self, dataset, batch_size, shuffle=True, drop_last=True, fill_mode='repeat'):
         self.dataset = dataset
         self.batch_size = batch_size
         self.shuffle = shuffle
         self.drop_last = drop_last
+        self.fill_mode = fill_mode
         self.indices = list(range(len(dataset)))
         
     def __iter__(self):
@@ -257,12 +343,32 @@ class RobustBatchSampler(Sampler):
         return (len(self.indices) + self.batch_size - 1) // self.batch_size
 
 
-def robust_collate_fn(batch):
+def robust_collate_fn(batch, fill_mode='repeat'):
     batch = [item for item in batch if item is not None]
+    
     if len(batch) == 0:
+        data_logger.warning("Empty batch after filtering None samples")
         return None
     
     clips, labels = zip(*batch)
+    clips = list(clips)
+    labels = list(labels)
+    
+    original_batch_size = len(clips)
+    if original_batch_size < 1:
+        data_logger.error("No valid samples in batch")
+        return None
+    
+    clip_shape = clips[0].shape
+    target_batch_size = None
+    for i in range(1, original_batch_size):
+        if clips[i].shape != clip_shape:
+            data_logger.warning(
+                f"Inconsistent clip shape: expected {clip_shape}, got {clips[i].shape}"
+            )
+            clips[i] = torch.zeros(clip_shape, dtype=clips[0].dtype)
+            labels[i] = labels[0] if labels else -1
+    
     clips = torch.stack(clips)
     labels = torch.tensor(labels)
     
@@ -283,7 +389,9 @@ class UCF101DataModule:
         mode: str = 'conv',
         val_split: float = 0.1,
         val_drop_last: bool = True,
-        seed: int = 42
+        seed: int = 42,
+        cache_dir: Optional[str] = None,
+        use_cache: bool = True
     ):
         self.root_dir = root_dir
         self.annotation_path = annotation_path
@@ -297,6 +405,8 @@ class UCF101DataModule:
         self.val_split = val_split
         self.val_drop_last = val_drop_last
         self.seed = seed
+        self.cache_dir = cache_dir
+        self.use_cache = use_cache
 
         self.train_dataset = None
         self.val_dataset = None
@@ -331,16 +441,16 @@ class UCF101DataModule:
         self.train_indices = [valid_idx_map[idx] for idx in train_indices if idx in valid_idx_map]
         self.val_indices = [valid_idx_map[idx] for idx in val_indices if idx in valid_idx_map]
         
-        print(f'\nDataset split:')
-        print(f'  Training samples: {len(self.train_indices)}')
-        print(f'  Validation samples: {len(self.val_indices)}')
+        data_logger.info(f'\nDataset split:')
+        data_logger.info(f'  Training samples: {len(self.train_indices)}')
+        data_logger.info(f'  Validation samples: {len(self.val_indices)}')
         
         return self.train_indices, self.val_indices
 
     def setup(self):
-        print('\n' + '='*60)
-        print('Setting up datasets...')
-        print('='*60)
+        data_logger.info('\n' + '='*60)
+        data_logger.info('Setting up UCF101 datasets...')
+        data_logger.info('='*60)
         
         full_train_dataset = UCF101Dataset(
             root_dir=self.root_dir,
@@ -351,7 +461,9 @@ class UCF101DataModule:
             frame_interval=self.frame_interval,
             image_size=self.image_size,
             mode=self.mode,
-            strict_decode=True
+            strict_decode=True,
+            cache_dir=self.cache_dir,
+            use_cache=self.use_cache
         )
         
         self._split_train_validation(full_train_dataset)
@@ -359,7 +471,7 @@ class UCF101DataModule:
         self.train_dataset = full_train_dataset
         self.val_dataset = full_train_dataset
         
-        print('\nLoading test dataset...')
+        data_logger.info('\nLoading test dataset...')
         self.test_dataset = UCF101Dataset(
             root_dir=self.root_dir,
             annotation_path=self.annotation_path,
@@ -369,9 +481,11 @@ class UCF101DataModule:
             frame_interval=self.frame_interval,
             image_size=self.image_size,
             mode=self.mode,
-            strict_decode=False
+            strict_decode=False,
+            cache_dir=self.cache_dir,
+            use_cache=self.use_cache
         )
-        print(f'  Test samples: {len(self.test_dataset)}')
+        data_logger.info(f'  Test samples: {len(self.test_dataset)}')
 
     def train_dataloader(self):
         if self.train_indices is None:
