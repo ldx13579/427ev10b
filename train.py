@@ -12,7 +12,7 @@ from configs.config import Config
 from models.convlstm import ConvLSTMModel
 from models.c3d import C3DModel
 from data.ucf101_dataset import UCF101DataModule
-from utils.utils import AverageMeter, accuracy, save_checkpoint, load_checkpoint
+from utils.utils import AverageMeter, accuracy, save_checkpoint, load_checkpoint, set_seed
 
 
 def parse_args():
@@ -31,6 +31,8 @@ def parse_args():
                         help='Batch size')
     parser.add_argument('--lr', type=float, default=None,
                         help='Learning rate')
+    parser.add_argument('--val_split', type=float, default=0.1,
+                        help='Fraction of training data to use for validation')
     parser.add_argument('--clip_len', type=int, default=16,
                         help='Number of frames per clip')
     parser.add_argument('--frame_interval', type=int, default=1,
@@ -51,6 +53,8 @@ def parse_args():
                         help='Evaluation frequency (in epochs)')
     parser.add_argument('--save_freq', type=int, default=5,
                         help='Checkpoint save frequency (in epochs)')
+    parser.add_argument('--seed', type=int, default=42,
+                        help='Random seed')
     
     return parser.parse_args()
 
@@ -69,7 +73,14 @@ def train_one_epoch(model, train_loader, criterion, optimizer, device, epoch, co
     pbar = tqdm(enumerate(train_loader), total=len(train_loader),
                 desc=f'Epoch {epoch + 1} [Train]')
     
-    for i, (inputs, targets) in pbar:
+    for i, batch in pbar:
+        if batch is None:
+            continue
+        
+        inputs, targets = batch
+        if inputs is None or targets is None:
+            continue
+        
         data_time.update(time.time() - end)
         
         inputs = inputs.to(device)
@@ -116,7 +127,7 @@ def train_one_epoch(model, train_loader, criterion, optimizer, device, epoch, co
     return losses.avg, top1.avg, top5.avg
 
 
-def validate(model, val_loader, criterion, device, epoch, config, writer):
+def validate(model, val_loader, criterion, device, epoch, config, writer=None):
     model.eval()
     
     batch_time = AverageMeter()
@@ -133,7 +144,14 @@ def validate(model, val_loader, criterion, device, epoch, config, writer):
         pbar = tqdm(enumerate(val_loader), total=len(val_loader),
                     desc=f'Epoch {epoch + 1} [Val]')
         
-        for i, (inputs, targets) in pbar:
+        for i, batch in pbar:
+            if batch is None:
+                continue
+            
+            inputs, targets = batch
+            if inputs is None or targets is None:
+                continue
+            
             inputs = inputs.to(device)
             targets = targets.to(device)
             
@@ -161,7 +179,7 @@ def validate(model, val_loader, criterion, device, epoch, config, writer):
     
     all_preds = np.array(all_preds)
     all_targets = np.array(all_targets)
-    overall_accuracy = np.mean(all_preds == all_targets) * 100
+    overall_accuracy = np.mean(all_preds == all_targets) * 100 if len(all_preds) > 0 else 0.0
     
     print(f'\nValidation Epoch: {epoch + 1} | '
           f'Loss: {losses.avg:.4f} | '
@@ -179,9 +197,19 @@ def validate(model, val_loader, criterion, device, epoch, config, writer):
     return losses.avg, top1.avg, top5.avg, overall_accuracy
 
 
+def get_current_lr(optimizer):
+    for param_group in optimizer.param_groups:
+        return param_group['lr']
+    return 0.0
+
+
 def main():
     args = parse_args()
     config = Config()
+    
+    if args.seed is not None:
+        set_seed(args.seed)
+        print(f'Random seed set to: {args.seed}')
     
     config.model = args.model
     config.data_dir = args.data_dir
@@ -194,6 +222,7 @@ def main():
     config.print_freq = args.print_freq
     config.eval_freq = args.eval_freq
     config.save_freq = args.save_freq
+    config.val_split = args.val_split
     
     if args.epochs is not None:
         config.epochs = args.epochs
@@ -218,15 +247,21 @@ def main():
         image_size=(config.image_size, config.image_size),
         batch_size=config.batch_size,
         num_workers=config.num_workers,
-        mode=mode
+        mode=mode,
+        val_split=config.val_split,
+        val_drop_last=config.val_drop_last,
+        seed=args.seed
     )
     data_module.setup()
     
     train_loader = data_module.train_dataloader()
     val_loader = data_module.val_dataloader()
+    test_loader = data_module.test_dataloader()
     
-    print(f'Train samples: {len(data_module.train_dataset)}')
-    print(f'Val samples: {len(data_module.val_dataset)}')
+    print(f'\nData Loaders:')
+    print(f'  Train batches: {len(train_loader)} (drop_last=True)')
+    print(f'  Val batches: {len(val_loader)} (drop_last={config.val_drop_last})')
+    print(f'  Test batches: {len(test_loader)} (drop_last=False)')
     
     if args.model == 'convlstm':
         model = ConvLSTMModel(
@@ -244,7 +279,7 @@ def main():
         )
     
     model = model.to(device)
-    print(f'Model parameters: {sum(p.numel() for p in model.parameters())}')
+    print(f'\nModel Parameters: {sum(p.numel() for p in model.parameters())}')
     
     criterion = nn.CrossEntropyLoss()
     
@@ -264,26 +299,50 @@ def main():
     
     start_epoch = 0
     best_top1 = 0.0
+    scheduler_resumed = False
     
     if args.resume:
         if os.path.isfile(args.resume):
-            print(f'Loading checkpoint: {args.resume}')
-            checkpoint = load_checkpoint(args.resume, model, optimizer)
+            print(f'\nLoading checkpoint: {args.resume}')
+            
+            checkpoint = load_checkpoint(
+                args.resume, 
+                model, 
+                optimizer, 
+                scheduler,
+                map_location=device
+            )
+            
             start_epoch = checkpoint['epoch']
             best_top1 = checkpoint.get('best_top1', 0.0)
+            
+            if 'scheduler_state_dict' in checkpoint:
+                scheduler_resumed = True
+                print('Learning rate scheduler state restored successfully')
+                print(f'Current learning rate: {get_current_lr(optimizer):.6f}')
+            
             print(f'Resumed from epoch {start_epoch}')
         else:
             print(f'No checkpoint found at {args.resume}')
     
     writer = SummaryWriter(os.path.join(args.log_dir, args.model))
     
-    print(f'\nStarting training for {config.epochs} epochs...')
-    print(f'Model: {args.model}')
-    print(f'Learning rate: {config.lr}')
-    print(f'Batch size: {config.batch_size}')
-    print('=' * 50)
+    print(f'\n' + '='*60)
+    print(f'Starting training for {config.epochs} epochs...')
+    print(f'  Model: {args.model}')
+    print(f'  Initial learning rate: {config.lr}')
+    print(f'  Batch size: {config.batch_size}')
+    print(f'  Scheduler milestones: {config.lr_steps}')
+    print(f'  Scheduler gamma: {config.lr_gamma}')
+    if scheduler_resumed:
+        print(f'  Scheduler state: RESUMED from checkpoint')
+    print('='*60)
     
     for epoch in range(start_epoch, config.epochs):
+        current_lr = get_current_lr(optimizer)
+        print(f'\nEpoch {epoch + 1}/{config.epochs} - Learning Rate: {current_lr:.6f}')
+        writer.add_scalar('train/learning_rate', current_lr, epoch)
+        
         train_loss, train_top1, train_top5 = train_one_epoch(
             model, train_loader, criterion, optimizer, device, epoch, config, writer
         )
@@ -309,10 +368,35 @@ def main():
                     'train_top1': train_top1,
                     'val_loss': val_loss,
                     'val_top1': val_top1,
+                    'config': {
+                        'lr': config.lr,
+                        'lr_steps': config.lr_steps,
+                        'lr_gamma': config.lr_gamma,
+                        'batch_size': config.batch_size,
+                        'epochs': config.epochs,
+                    }
                 }, is_best, args.save_dir, prefix=args.model)
     
     writer.close()
-    print(f'\nTraining complete! Best Top-1 accuracy: {best_top1:.2f}%')
+    print(f'\n' + '='*60)
+    print(f'Training complete!')
+    print(f'  Best Top-1 accuracy (Val): {best_top1:.2f}%')
+    print(f'  Final epoch: {config.epochs}')
+    print('='*60)
+    
+    print(f'\nRunning final evaluation on test set...')
+    test_loss, test_top1, test_top5, test_overall = validate(
+        model, test_loader, criterion, device, config.epochs - 1, config, writer=None
+    )
+    
+    print(f'\n' + '='*60)
+    print('FINAL TEST SET PERFORMANCE')
+    print('='*60)
+    print(f'  Test Loss: {test_loss:.4f}')
+    print(f'  Test Top-1 Accuracy: {test_top1:.2f}%')
+    print(f'  Test Top-5 Accuracy: {test_top5:.2f}%')
+    print(f'  Test Overall Accuracy: {test_overall:.2f}%')
+    print('='*60)
 
 
 if __name__ == '__main__':
