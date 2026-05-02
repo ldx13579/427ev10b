@@ -7,14 +7,18 @@ import torch.optim as optim
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 import numpy as np
+import json
 
 from configs.config import Config
 from models.convlstm import ConvLSTMModel
 from models.c3d import C3DModel
 from models.differential_attention import DifferentialAttentionModel
+from models.temporal_swin import TemporalSwinClassifier
+from models.swin_skeleton_fusion import SwinSkeletonFusionModel, EfficientSwinSkeletonFusion
+from models.adaptive_sampler import AdaptiveFrameSampler, AdaptiveSamplingDataLoaderWrapper
 from data.ucf101_dataset import UCF101DataModule
 from data.hmdb51_dataset import HMDB51DataModule
-from utils.utils import AverageMeter, accuracy, save_checkpoint, load_checkpoint, set_seed
+from utils.utils import AverageMeter, accuracy, save_checkpoint, load_checkpoint, set_seed, data_logger
 
 
 DATASET_INFO = {
@@ -25,9 +29,9 @@ DATASET_INFO = {
 
 def parse_args():
     parser = argparse.ArgumentParser(description='Train video action recognition models')
-    parser.add_argument('--model', type=str, default='diff_attn', 
-                        choices=['convlstm', 'c3d', 'diff_attn'],
-                        help='Model to train: convlstm, c3d, or diff_attn')
+    parser.add_argument('--model', type=str, default='swin_skeleton', 
+                        choices=['convlstm', 'c3d', 'diff_attn', 'temporal_swin', 'swin_skeleton', 'efficient_swin'],
+                        help='Model to train: convlstm, c3d, diff_attn, temporal_swin, swin_skeleton, or efficient_swin')
     parser.add_argument('--dataset', type=str, default='ucf101',
                         choices=['ucf101', 'hmdb51'],
                         help='Dataset to use: ucf101 or hmdb51')
@@ -59,6 +63,8 @@ def parse_args():
                         help='Directory to save checkpoints')
     parser.add_argument('--log_dir', type=str, default='./logs',
                         help='Directory for tensorboard logs')
+    parser.add_argument('--cache_dir', type=str, default='./data_cache',
+                        help='Directory for video cache files')
     parser.add_argument('--print_freq', type=int, default=10,
                         help='Print frequency')
     parser.add_argument('--eval_freq', type=int, default=1,
@@ -78,6 +84,37 @@ def parse_args():
                         help='Number of differential attention blocks')
     parser.add_argument('--base_channels', type=int, default=64,
                         help='Base channels for the model')
+    
+    parser.add_argument('--swin_embed_dim', type=int, default=96,
+                        help='Embedding dimension for Swin Transformer')
+    parser.add_argument('--swin_depths', type=int, nargs='+', default=[2, 2, 6, 2],
+                        help='Depths for each Swin stage')
+    parser.add_argument('--swin_num_heads', type=int, nargs='+', default=[3, 6, 12, 24],
+                        help='Number of heads for each Swin stage')
+    parser.add_argument('--swin_window_size', type=int, nargs='+', default=[2, 7, 7],
+                        help='Window size for Swin Transformer (T, H, W)')
+    
+    parser.add_argument('--skeleton_hidden_dim', type=int, default=256,
+                        help='Hidden dimension for skeleton feature extractor')
+    parser.add_argument('--fusion_hidden_dim', type=int, default=512,
+                        help='Hidden dimension for cross-attention fusion')
+    parser.add_argument('--fusion_num_blocks', type=int, default=2,
+                        help='Number of cross-attention fusion blocks')
+    parser.add_argument('--freeze_pose_estimator', action='store_true',
+                        help='Freeze the pose estimator during training')
+    parser.add_argument('--pose_width_mult', type=float, default=1.0,
+                        help='Width multiplier for lightweight pose estimator')
+    
+    parser.add_argument('--use_adaptive_sampling', action='store_true',
+                        help='Enable adaptive frame sampling')
+    parser.add_argument('--adaptive_target_clip_len', type=int, default=8,
+                        help='Target clip length for adaptive sampling')
+    parser.add_argument('--adaptive_max_interval', type=int, default=4,
+                        help='Maximum frame interval for adaptive sampling')
+    parser.add_argument('--adaptive_threshold', type=float, default=0.3,
+                        help='Complexity threshold for adaptive sampling')
+    parser.add_argument('--use_learned_motion', action='store_true',
+                        help='Use learned motion estimator for adaptive sampling')
     
     return parser.parse_args()
 
@@ -141,7 +178,7 @@ def train_one_epoch(model, train_loader, criterion, optimizer, device, epoch, co
             writer.add_scalar('train/top1', top1.avg, global_step)
             writer.add_scalar('train/top5', top5.avg, global_step)
     
-    print(f'\nTrain Epoch: {epoch + 1} | '
+    data_logger.info(f'\nTrain Epoch: {epoch + 1} | '
           f'Loss: {losses.avg:.4f} | '
           f'Top1: {top1.avg:.2f}% | '
           f'Top5: {top5.avg:.2f}% | '
@@ -204,7 +241,7 @@ def validate(model, val_loader, criterion, device, epoch, config, writer=None):
     all_targets = np.array(all_targets)
     overall_accuracy = np.mean(all_preds == all_targets) * 100 if len(all_preds) > 0 else 0.0
     
-    print(f'\nValidation Epoch: {epoch + 1} | '
+    data_logger.info(f'\nValidation Epoch: {epoch + 1} | '
           f'Loss: {losses.avg:.4f} | '
           f'Top1: {top1.avg:.2f}% | '
           f'Top5: {top5.avg:.2f}% | '
@@ -233,7 +270,7 @@ def get_model(args, num_classes):
         model = ConvLSTMModel(
             input_dim=3,
             hidden_dim=config.hidden_dim,
-            kernel_size=tuple(config.kernel_size),
+            kernel_size=config.kernel_size,
             num_layers=config.num_layers,
             num_classes=num_classes,
             dropout=config.dropout
@@ -254,6 +291,57 @@ def get_model(args, num_classes):
             use_ctr=not args.no_ctr,
             ctr_num_groups=args.ctr_num_groups
         )
+    elif args.model == 'temporal_swin':
+        model = TemporalSwinClassifier(
+            num_classes=num_classes,
+            patch_size=(2, 4, 4),
+            in_chans=3,
+            embed_dim=args.swin_embed_dim,
+            depths=args.swin_depths,
+            num_heads=args.swin_num_heads,
+            window_size=tuple(args.swin_window_size),
+            drop_rate=0.0,
+            drop_path_rate=0.1,
+            classifier_dropout=0.5
+        )
+    elif args.model == 'swin_skeleton':
+        model = SwinSkeletonFusionModel(
+            num_classes=num_classes,
+            rgb_patch_size=(2, 4, 4),
+            rgb_in_chans=3,
+            rgb_embed_dim=args.swin_embed_dim,
+            rgb_depths=args.swin_depths,
+            rgb_num_heads=args.swin_num_heads,
+            rgb_window_size=tuple(args.swin_window_size),
+            rgb_drop_rate=0.0,
+            rgb_drop_path_rate=0.1,
+            pose_width_mult=args.pose_width_mult,
+            skeleton_hidden_dim=args.skeleton_hidden_dim,
+            skeleton_output_dim=args.skeleton_hidden_dim * 2,
+            temporal_hidden_dim=args.fusion_hidden_dim,
+            fusion_hidden_dim=args.fusion_hidden_dim,
+            fusion_num_cross_blocks=args.fusion_num_blocks,
+            fusion_num_heads=args.num_heads,
+            fusion_mlp_ratio=4.0,
+            fusion_output_dim=args.fusion_hidden_dim * 2,
+            fusion_dropout=0.1,
+            classifier_dropout=0.5,
+            freeze_pose_estimator=args.freeze_pose_estimator
+        )
+    elif args.model == 'efficient_swin':
+        model = EfficientSwinSkeletonFusion(
+            num_classes=num_classes,
+            rgb_embed_dim=48,
+            rgb_depths=[1, 1, 3, 1],
+            rgb_num_heads=[2, 4, 8, 16],
+            pose_width_mult=0.5,
+            skeleton_hidden_dim=128,
+            skeleton_output_dim=256,
+            fusion_hidden_dim=256,
+            fusion_num_cross_blocks=1,
+            fusion_num_heads=4,
+            classifier_dropout=0.5
+        )
     else:
         raise ValueError(f"Unknown model: {args.model}")
     
@@ -261,6 +349,8 @@ def get_model(args, num_classes):
 
 
 def get_data_module(args):
+    use_cache = args.cache_dir is not None and os.path.exists(args.cache_dir) or args.cache_dir
+    
     if args.dataset == 'ucf101':
         mode = '3d' if args.model == 'c3d' else 'conv'
         data_module = UCF101DataModule(
@@ -275,7 +365,9 @@ def get_data_module(args):
             mode=mode,
             val_split=args.val_split,
             val_drop_last=True,
-            seed=args.seed
+            seed=args.seed,
+            cache_dir=args.cache_dir,
+            use_cache=use_cache
         )
     elif args.dataset == 'hmdb51':
         mode = '3d' if args.model == 'c3d' else 'conv'
@@ -291,7 +383,9 @@ def get_data_module(args):
             mode=mode,
             val_split=args.val_split,
             val_drop_last=True,
-            seed=args.seed
+            seed=args.seed,
+            cache_dir=args.cache_dir,
+            use_cache=use_cache
         )
     else:
         raise ValueError(f"Unknown dataset: {args.dataset}")
@@ -305,7 +399,7 @@ def main():
     
     if args.seed is not None:
         set_seed(args.seed)
-        print(f'Random seed set to: {args.seed}')
+        data_logger.info(f'Random seed set to: {args.seed}')
     
     dataset_info = DATASET_INFO[args.dataset]
     num_classes = dataset_info['num_classes']
@@ -332,29 +426,52 @@ def main():
         config.lr = args.lr
     
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f'Using device: {device}')
+    data_logger.info(f'Using device: {device}')
     
     os.makedirs(args.save_dir, exist_ok=True)
     os.makedirs(args.log_dir, exist_ok=True)
+    if args.cache_dir:
+        os.makedirs(args.cache_dir, exist_ok=True)
     
-    print(f'\n' + '='*60)
-    print(f'Training Configuration')
-    print('='*60)
-    print(f'  Dataset: {dataset_info["name"]} ({num_classes} classes)')
-    print(f'  Model: {args.model}')
+    data_logger.info(f'\n' + '='*60)
+    data_logger.info(f'Training Configuration')
+    data_logger.info('='*60)
+    data_logger.info(f'  Dataset: {dataset_info["name"]} ({num_classes} classes)')
+    data_logger.info(f'  Model: {args.model}')
+    
     if args.model == 'diff_attn':
-        print(f'  - Base Channels: {args.base_channels}')
-        print(f'  - Attention Heads: {args.num_heads}')
-        print(f'  - Diff Blocks: {args.num_diff_blocks}')
-        print(f'  - CTR Module: {"Disabled" if args.no_ctr else "Enabled"}')
+        data_logger.info(f'  - Base Channels: {args.base_channels}')
+        data_logger.info(f'  - Attention Heads: {args.num_heads}')
+        data_logger.info(f'  - Diff Blocks: {args.num_diff_blocks}')
+        data_logger.info(f'  - CTR Module: {"Disabled" if args.no_ctr else "Enabled"}')
         if not args.no_ctr:
-            print(f'  - CTR Groups: {args.ctr_num_groups}')
-    print(f'  Epochs: {config.epochs}')
-    print(f'  Batch Size: {config.batch_size}')
-    print(f'  Learning Rate: {config.lr}')
-    print(f'  Clip Length: {args.clip_len}')
-    print(f'  Image Size: {args.image_size}')
-    print('='*60)
+            data_logger.info(f'  - CTR Groups: {args.ctr_num_groups}')
+    elif args.model in ['temporal_swin', 'swin_skeleton']:
+        data_logger.info(f'  - Swin Embed Dim: {args.swin_embed_dim}')
+        data_logger.info(f'  - Swin Depths: {args.swin_depths}')
+        data_logger.info(f'  - Swin Heads: {args.swin_num_heads}')
+        data_logger.info(f'  - Window Size: {args.swin_window_size}')
+        if args.model == 'swin_skeleton':
+            data_logger.info(f'  - Skeleton Hidden Dim: {args.skeleton_hidden_dim}')
+            data_logger.info(f'  - Fusion Hidden Dim: {args.fusion_hidden_dim}')
+            data_logger.info(f'  - Fusion Blocks: {args.fusion_num_blocks}')
+            data_logger.info(f'  - Freeze Pose Estimator: {args.freeze_pose_estimator}')
+    elif args.model == 'efficient_swin':
+        data_logger.info(f'  - Efficient lightweight configuration')
+    
+    if args.use_adaptive_sampling:
+        data_logger.info(f'\n  Adaptive Sampling: Enabled')
+        data_logger.info(f'  - Target Clip Length: {args.adaptive_target_clip_len}')
+        data_logger.info(f'  - Max Frame Interval: {args.adaptive_max_interval}')
+        data_logger.info(f'  - Complexity Threshold: {args.adaptive_threshold}')
+        data_logger.info(f'  - Learned Motion Estimator: {args.use_learned_motion}')
+    
+    data_logger.info(f'\n  Epochs: {config.epochs}')
+    data_logger.info(f'  Batch Size: {config.batch_size}')
+    data_logger.info(f'  Learning Rate: {config.lr}')
+    data_logger.info(f'  Clip Length: {args.clip_len}')
+    data_logger.info(f'  Image Size: {args.image_size}')
+    data_logger.info('='*60)
     
     data_module = get_data_module(args)
     data_module.setup()
@@ -363,19 +480,54 @@ def main():
     val_loader = data_module.val_dataloader()
     test_loader = data_module.test_dataloader()
     
-    print(f'\nData Loaders:')
-    print(f'  Train batches: {len(train_loader)} (drop_last=True)')
-    print(f'  Val batches: {len(val_loader)} (drop_last=True)')
-    print(f'  Test batches: {len(test_loader)} (drop_last=False)')
+    adaptive_sampler = None
+    if args.use_adaptive_sampling:
+        data_logger.info('\nInitializing adaptive frame sampler...')
+        adaptive_sampler = AdaptiveFrameSampler(
+            target_clip_len=args.adaptive_target_clip_len,
+            max_frame_interval=args.adaptive_max_interval,
+            min_frame_interval=1,
+            complexity_threshold=args.adaptive_threshold,
+            use_learned_estimator=args.use_learned_motion
+        )
+        
+        train_loader = AdaptiveSamplingDataLoaderWrapper(
+            base_loader=train_loader,
+            sampler=adaptive_sampler,
+            target_clip_len=args.adaptive_target_clip_len,
+            device=device if args.use_learned_motion else None
+        )
+        
+        val_loader = AdaptiveSamplingDataLoaderWrapper(
+            base_loader=val_loader,
+            sampler=adaptive_sampler,
+            target_clip_len=args.adaptive_target_clip_len,
+            device=device if args.use_learned_motion else None
+        )
+    
+    data_logger.info(f'\nData Loaders:')
+    data_logger.info(f'  Train batches: {len(train_loader)} (drop_last=True)')
+    data_logger.info(f'  Val batches: {len(val_loader)} (drop_last=True)')
+    data_logger.info(f'  Test batches: {len(test_loader)} (drop_last=False)')
     
     model = get_model(args, num_classes)
     model = model.to(device)
     
     num_params = sum(p.numel() for p in model.parameters())
     num_trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f'\nModel Parameters:')
-    print(f'  Total: {num_params:,}')
-    print(f'  Trainable: {num_trainable_params:,}')
+    data_logger.info(f'\nModel Parameters:')
+    data_logger.info(f'  Total: {num_params:,}')
+    data_logger.info(f'  Trainable: {num_trainable_params:,}')
+    
+    if hasattr(model, 'get_num_params') and callable(getattr(model, 'get_num_params')):
+        try:
+            param_breakdown = model.get_num_params(breakdown=True)
+            if isinstance(param_breakdown, dict):
+                data_logger.info(f'\n  Parameter Breakdown:')
+                for name, count in param_breakdown.items():
+                    data_logger.info(f'    - {name}: {count:,}')
+        except:
+            pass
     
     criterion = nn.CrossEntropyLoss()
     
@@ -399,7 +551,7 @@ def main():
     
     if args.resume:
         if os.path.isfile(args.resume):
-            print(f'\nLoading checkpoint: {args.resume}')
+            data_logger.info(f'\nLoading checkpoint: {args.resume}')
             
             checkpoint = load_checkpoint(
                 args.resume, 
@@ -414,32 +566,42 @@ def main():
             
             if 'scheduler_state_dict' in checkpoint:
                 scheduler_resumed = True
-                print('Learning rate scheduler state restored successfully')
-                print(f'Current learning rate: {get_current_lr(optimizer):.6f}')
+                data_logger.info('Learning rate scheduler state restored successfully')
+                data_logger.info(f'Current learning rate: {get_current_lr(optimizer):.6f}')
             
-            print(f'Resumed from epoch {start_epoch}')
+            data_logger.info(f'Resumed from epoch {start_epoch}')
         else:
-            print(f'No checkpoint found at {args.resume}')
+            data_logger.info(f'No checkpoint found at {args.resume}')
     
     experiment_name = f'{args.dataset}_{args.model}'
     writer = SummaryWriter(os.path.join(args.log_dir, experiment_name))
     
-    print(f'\n' + '='*60)
-    print(f'Starting training for {config.epochs} epochs...')
-    print(f'  Scheduler milestones: {config.lr_steps}')
-    print(f'  Scheduler gamma: {config.lr_gamma}')
+    data_logger.info(f'\n' + '='*60)
+    data_logger.info(f'Starting training for {config.epochs} epochs...')
+    data_logger.info(f'  Scheduler milestones: {config.lr_steps}')
+    data_logger.info(f'  Scheduler gamma: {config.lr_gamma}')
     if scheduler_resumed:
-        print(f'  Scheduler state: RESUMED from checkpoint')
-    print('='*60)
+        data_logger.info(f'  Scheduler state: RESUMED from checkpoint')
+    data_logger.info('='*60)
     
     for epoch in range(start_epoch, config.epochs):
         current_lr = get_current_lr(optimizer)
-        print(f'\nEpoch {epoch + 1}/{config.epochs} - Learning Rate: {current_lr:.6f}')
+        data_logger.info(f'\nEpoch {epoch + 1}/{config.epochs} - Learning Rate: {current_lr:.6f}')
         writer.add_scalar('train/learning_rate', current_lr, epoch)
         
         train_loss, train_top1, train_top5 = train_one_epoch(
             model, train_loader, criterion, optimizer, device, epoch, config, writer
         )
+        
+        if args.use_adaptive_sampling and adaptive_sampler is not None:
+            stats = adaptive_sampler.get_statistics()
+            data_logger.info(f'\nAdaptive Sampling Statistics:')
+            data_logger.info(f'  Total frames processed: {stats.get("total_frames_processed", 0)}')
+            data_logger.info(f'  Total frames sampled: {stats.get("total_frames_sampled", 0)}')
+            if stats.get('total_frames_processed', 0) > 0:
+                sampling_ratio = stats.get('total_frames_sampled', 0) / stats.get('total_frames_processed', 1)
+                data_logger.info(f'  Sampling ratio: {sampling_ratio:.2%}')
+                writer.add_scalar('train/sampling_ratio', sampling_ratio, epoch)
         
         scheduler.step()
         
@@ -472,31 +634,44 @@ def main():
                         'epochs': config.epochs,
                         'clip_len': args.clip_len,
                         'image_size': args.image_size,
+                        'use_adaptive_sampling': args.use_adaptive_sampling,
+                        'adaptive_target_clip_len': args.adaptive_target_clip_len if args.use_adaptive_sampling else None,
                     }
                 }, is_best, args.save_dir, prefix=experiment_name)
     
     writer.close()
-    print(f'\n' + '='*60)
-    print(f'Training complete!')
-    print(f'  Best Top-1 accuracy (Val): {best_top1:.2f}%')
-    print(f'  Final epoch: {config.epochs}')
-    print('='*60)
+    data_logger.info(f'\n' + '='*60)
+    data_logger.info(f'Training complete!')
+    data_logger.info(f'  Best Top-1 accuracy (Val): {best_top1:.2f}%')
+    data_logger.info(f'  Final epoch: {config.epochs}')
+    data_logger.info('='*60)
     
-    print(f'\nRunning final evaluation on test set...')
+    data_logger.info(f'\nRunning final evaluation on test set...')
     test_loss, test_top1, test_top5, test_overall = validate(
         model, test_loader, criterion, device, config.epochs - 1, config, writer=None
     )
     
-    print(f'\n' + '='*60)
-    print('FINAL TEST SET PERFORMANCE')
-    print('='*60)
-    print(f'  Dataset: {dataset_info["name"]}')
-    print(f'  Model: {args.model}')
-    print(f'  Test Loss: {test_loss:.4f}')
-    print(f'  Test Top-1 Accuracy: {test_top1:.2f}%')
-    print(f'  Test Top-5 Accuracy: {test_top5:.2f}%')
-    print(f'  Test Overall Accuracy: {test_overall:.2f}%')
-    print('='*60)
+    data_logger.info(f'\n' + '='*60)
+    data_logger.info('FINAL TEST SET PERFORMANCE')
+    data_logger.info('='*60)
+    data_logger.info(f'  Dataset: {dataset_info["name"]}')
+    data_logger.info(f'  Model: {args.model}')
+    data_logger.info(f'  Test Loss: {test_loss:.4f}')
+    data_logger.info(f'  Test Top-1 Accuracy: {test_top1:.2f}%')
+    data_logger.info(f'  Test Top-5 Accuracy: {test_top5:.2f}%')
+    data_logger.info(f'  Test Overall Accuracy: {test_overall:.2f}%')
+    
+    if args.use_adaptive_sampling and adaptive_sampler is not None:
+        stats = adaptive_sampler.get_statistics()
+        data_logger.info(f'\n  Adaptive Sampling Statistics:')
+        data_logger.info(f'    - Total frames processed: {stats.get("total_frames_processed", 0)}')
+        data_logger.info(f'    - Total frames sampled: {stats.get("total_frames_sampled", 0)}')
+        if stats.get('total_frames_processed', 0) > 0:
+            sampling_ratio = stats.get('total_frames_sampled', 0) / stats.get('total_frames_processed', 1)
+            data_logger.info(f'    - Sampling ratio: {sampling_ratio:.2%}')
+            data_logger.info(f'    - Expected computation reduction: {(1 - sampling_ratio):.2%}')
+    
+    data_logger.info('='*60)
     
     results = {
         'dataset': args.dataset,
@@ -509,11 +684,23 @@ def main():
         'num_trainable_parameters': num_trainable_params,
     }
     
+    if args.use_adaptive_sampling and adaptive_sampler is not None:
+        stats = adaptive_sampler.get_statistics()
+        results['adaptive_sampling'] = {
+            'target_clip_len': args.adaptive_target_clip_len,
+            'max_interval': args.adaptive_max_interval,
+            'threshold': args.adaptive_threshold,
+            'total_frames_processed': stats.get('total_frames_processed', 0),
+            'total_frames_sampled': stats.get('total_frames_sampled', 0),
+            'sampling_ratio': stats.get('sampling_ratio', 0) if 'sampling_ratio' in stats else 
+                (stats.get('total_frames_sampled', 0) / stats.get('total_frames_processed', 1) 
+                 if stats.get('total_frames_processed', 0) > 0 else 0)
+        }
+    
     results_path = os.path.join(args.save_dir, f'{experiment_name}_results.json')
-    import json
     with open(results_path, 'w') as f:
         json.dump(results, f, indent=2)
-    print(f'\nResults saved to: {results_path}')
+    data_logger.info(f'\nResults saved to: {results_path}')
 
 
 if __name__ == '__main__':
