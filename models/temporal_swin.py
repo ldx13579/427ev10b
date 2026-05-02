@@ -246,34 +246,67 @@ class SwinTransformerBlock3D(nn.Module):
 
 
 class PatchMerging3D(nn.Module):
-    def __init__(self, dim, norm_layer=nn.LayerNorm):
+    def __init__(self, dim, norm_layer=nn.LayerNorm, use_temporal_downsample=False):
         super().__init__()
         self.dim = dim
-        self.reduction = nn.Linear(4 * dim, 2 * dim, bias=False)
-        self.norm = norm_layer(4 * dim)
+        self.use_temporal_downsample = use_temporal_downsample
+        
+        if use_temporal_downsample:
+            self.reduction = nn.Linear(8 * dim, 2 * dim, bias=False)
+            self.norm = norm_layer(8 * dim)
+        else:
+            self.reduction = nn.Linear(4 * dim, 2 * dim, bias=False)
+            self.norm = norm_layer(4 * dim)
 
     def forward(self, x):
         B, T, H, W, C = x.shape
+        
+        if self.use_temporal_downsample:
+            pad_t = 0 if T % 2 == 0 else 1
+            pad_h = 0 if H % 2 == 0 else 1
+            pad_w = 0 if W % 2 == 0 else 1
+            
+            if pad_t > 0 or pad_h > 0 or pad_w > 0:
+                x = F.pad(x, (0, 0, 0, pad_w, 0, pad_h, 0, pad_t, 0, 0))
+                T = T + pad_t
+                H = H + pad_h
+                W = W + pad_w
+            
+            x00 = x[:, 0::2, 0::2, 0::2, :]
+            x01 = x[:, 0::2, 0::2, 1::2, :]
+            x02 = x[:, 0::2, 1::2, 0::2, :]
+            x03 = x[:, 0::2, 1::2, 1::2, :]
+            x10 = x[:, 1::2, 0::2, 0::2, :]
+            x11 = x[:, 1::2, 0::2, 1::2, :]
+            x12 = x[:, 1::2, 1::2, 0::2, :]
+            x13 = x[:, 1::2, 1::2, 1::2, :]
+            
+            x = torch.cat([x00, x01, x02, x03, x10, x11, x12, x13], -1)
+        else:
+            pad_h = 0 if H % 2 == 0 else 1
+            pad_w = 0 if W % 2 == 0 else 1
 
-        pad_h = 0 if H % 2 == 0 else 1
-        pad_w = 0 if W % 2 == 0 else 1
+            if pad_h > 0 or pad_w > 0:
+                x = F.pad(x, (0, 0, 0, pad_w, 0, pad_h, 0, 0, 0, 0))
+                H = H + pad_h
+                W = W + pad_w
 
-        if pad_h > 0 or pad_w > 0:
-            x = F.pad(x, (0, 0, 0, pad_w, 0, pad_h, 0, 0, 0, 0))
-            H = H + pad_h
-            W = W + pad_w
+            x0 = x[:, :, 0::2, 0::2, :]
+            x1 = x[:, :, 0::2, 1::2, :]
+            x2 = x[:, :, 1::2, 0::2, :]
+            x3 = x[:, :, 1::2, 1::2, :]
 
-        x0 = x[:, :, 0::2, 0::2, :]
-        x1 = x[:, :, 0::2, 1::2, :]
-        x2 = x[:, :, 1::2, 0::2, :]
-        x3 = x[:, :, 1::2, 1::2, :]
-
-        x = torch.cat([x0, x1, x2, x3], -1)
+            x = torch.cat([x0, x1, x2, x3], -1)
 
         x = self.norm(x)
         x = self.reduction(x)
 
         return x
+
+
+class TemporalPatchMerging(PatchMerging3D):
+    def __init__(self, dim, norm_layer=nn.LayerNorm):
+        super().__init__(dim, norm_layer, use_temporal_downsample=True)
 
 
 class DropPath(nn.Module):
@@ -352,13 +385,15 @@ class TemporalSwinTransformer(nn.Module):
                  norm_layer=nn.LayerNorm,
                  patch_norm=True,
                  use_checkpoint=False,
-                 frozen_stages=-1):
+                 frozen_stages=-1,
+                 temporal_downsample_layers: Tuple[int, ...] = (1, 2)):
         super().__init__()
 
         self.num_layers = len(depths)
         self.embed_dim = embed_dim
         self.patch_norm = patch_norm
         self.frozen_stages = frozen_stages
+        self.temporal_downsample_layers = temporal_downsample_layers
 
         self.patch_embed = PatchEmbed3D(
             patch_size=patch_size, in_chans=in_chans, embed_dim=embed_dim,
@@ -370,6 +405,13 @@ class TemporalSwinTransformer(nn.Module):
 
         self.layers = nn.ModuleList()
         for i_layer in range(self.num_layers):
+            use_temporal_downsample = i_layer in temporal_downsample_layers
+            
+            if use_temporal_downsample:
+                downsample_cls = TemporalPatchMerging if (i_layer < self.num_layers - 1) else None
+            else:
+                downsample_cls = PatchMerging3D if (i_layer < self.num_layers - 1) else None
+            
             layer = BasicLayer3D(
                 dim=int(embed_dim * 2 ** i_layer),
                 depth=depths[i_layer],
@@ -382,7 +424,7 @@ class TemporalSwinTransformer(nn.Module):
                 attn_drop=attn_drop_rate,
                 drop_path=dpr[sum(depths[:i_layer]):sum(depths[:i_layer + 1])],
                 norm_layer=norm_layer,
-                downsample=PatchMerging3D if (i_layer < self.num_layers - 1) else None,
+                downsample=downsample_cls,
                 use_checkpoint=use_checkpoint)
             self.layers.append(layer)
 

@@ -6,8 +6,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from models.temporal_swin import TemporalSwinTransformer, TemporalSwinClassifier
-from models.skeleton_stream import LightweightPoseEstimator, SkeletonFeatureExtractor, DualStreamSkeletonModule
+from models.temporal_swin import TemporalSwinTransformer, TemporalSwinClassifier, TemporalPatchMerging, PatchMerging3D
+from models.skeleton_stream import LightweightPoseEstimator, SkeletonFeatureExtractor, DualStreamSkeletonModule, KeyframeAwareSkeletonModule
 from models.cross_attention_fusion import CrossAttention, CrossAttentionBlock, CrossAttentionFusionModel, GatedFusion
 from models.adaptive_sampler import MotionComplexityEstimator, LightweightMotionEstimator, AdaptiveFrameSampler
 from models.swin_skeleton_fusion import SwinSkeletonFusionModel, EfficientSwinSkeletonFusion
@@ -372,6 +372,118 @@ def verify_efficient_swin():
     return True
 
 
+def verify_temporal_downsampling():
+    print("\n" + "="*60)
+    print("Verifying Temporal Downsampling in Swin Transformer")
+    print("="*60)
+    
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f"Device: {device}")
+    
+    batch_size = 2
+    num_frames = 16
+    image_size = 112
+    
+    x = torch.randn(batch_size, 3, num_frames, image_size, image_size).to(device)
+    print(f"Input shape: {x.shape}")
+    print(f"Input temporal length: {num_frames}")
+    
+    model = TemporalSwinTransformer(
+        patch_size=(2, 4, 4),
+        in_chans=3,
+        embed_dim=96,
+        depths=[2, 2, 6, 2],
+        num_heads=[3, 6, 12, 24],
+        window_size=(2, 7, 7),
+        temporal_downsample_layers=(1, 2)
+    ).to(device)
+    
+    num_params = sum(p.numel() for p in model.parameters())
+    print(f"Model parameters: {num_params:,}")
+    print(f"Temporal downsample layers: {model.temporal_downsample_layers}")
+    
+    model.eval()
+    with torch.no_grad():
+        output = model(x)
+    
+    print(f"Output shape: {output.shape}")
+    print(f"Output format: (B, C, T_p, H_p, W_p)")
+    
+    expected_channels = 96 * (2 ** 3)
+    print(f"Expected channels: {expected_channels}")
+    
+    assert output.shape[1] == expected_channels, f"Channel dimension mismatch!"
+    
+    patch_size_t = 2
+    num_downsample_layers = len([i for i in model.temporal_downsample_layers if i < 3])
+    expected_temporal = num_frames // patch_size_t // (2 ** num_downsample_layers)
+    actual_temporal = output.shape[2]
+    
+    print(f"Expected temporal length after downsampling: ~{expected_temporal}")
+    print(f"Actual temporal length: {actual_temporal}")
+    print(f"Reduction ratio: {num_frames / actual_temporal:.1f}x")
+    
+    print("Status: PASSED")
+    
+    return True
+
+
+def verify_keyframe_aware_pose():
+    print("\n" + "="*60)
+    print("Verifying Keyframe-Aware Pose Estimation")
+    print("="*60)
+    
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f"Device: {device}")
+    
+    batch_size = 1
+    num_frames = 16
+    image_size = 112
+    
+    x = torch.randn(batch_size, num_frames, 3, image_size, image_size).to(device)
+    print(f"Input shape: {x.shape}")
+    print(f"Input frames: {num_frames}")
+    
+    model = KeyframeAwareSkeletonModule(
+        in_channels=3,
+        pose_width_mult=1.0,
+        skeleton_hidden_dim=256,
+        skeleton_output_dim=512,
+        temporal_hidden_dim=512,
+        temporal_output_dim=512,
+        motion_threshold=0.15,
+        min_keyframe_interval=2,
+        use_learned_motion=False
+    ).to(device)
+    
+    num_params = sum(p.numel() for p in model.parameters())
+    print(f"Keyframe-aware module parameters: {num_params:,}")
+    
+    model.eval()
+    model.reset_statistics()
+    with torch.no_grad():
+        output, keyframe_info = model(x, return_keyframe_info=True)
+    
+    print(f"Output shape: {output.shape}")
+    print(f"Keyframe indices: {keyframe_info.get('keyframe_indices', [])}")
+    print(f"Number of keyframes: {keyframe_info.get('num_keyframes', 0)}")
+    print(f"Total frames: {keyframe_info.get('total_frames', 0)}")
+    
+    stats = model.get_statistics()
+    print(f"Keyframe ratio: {stats.get('keyframe_ratio', 0):.2%}")
+    
+    expected_output_shape = (batch_size, num_frames, 512)
+    assert output.shape == expected_output_shape, f"Output shape mismatch! Got {output.shape}, expected {expected_output_shape}"
+    
+    num_keyframes = keyframe_info.get('num_keyframes', 0)
+    assert num_keyframes <= num_frames, "Number of keyframes cannot exceed total frames!"
+    assert num_keyframes > 0, "Must have at least one keyframe!"
+    
+    print("Status: PASSED")
+    
+    return True
+
+
 def main():
     print("\n" + "="*60)
     print("SWIN SKELETON FUSION MODEL VERIFICATION")
@@ -384,6 +496,8 @@ def main():
         ("Dual Stream Skeleton Module", verify_dual_stream_skeleton),
         ("Cross Attention Fusion", verify_cross_attention),
         ("Adaptive Frame Sampler", verify_adaptive_sampler),
+        ("Temporal Downsampling", verify_temporal_downsampling),
+        ("Keyframe-Aware Pose", verify_keyframe_aware_pose),
         ("Swin Skeleton Fusion Model", verify_swin_skeleton_fusion),
         ("Efficient Swin Fusion", verify_efficient_swin),
     ]

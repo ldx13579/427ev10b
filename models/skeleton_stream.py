@@ -311,3 +311,220 @@ class DualStreamSkeletonModule(nn.Module):
     
     def get_num_params(self):
         return sum(p.numel() for p in self.parameters())
+
+
+class KeyframeAwareSkeletonModule(nn.Module):
+    def __init__(self, 
+                 in_channels: int = 3,
+                 pose_width_mult: float = 1.0,
+                 skeleton_hidden_dim: int = 256,
+                 skeleton_output_dim: int = 512,
+                 temporal_hidden_dim: int = 512,
+                 temporal_output_dim: int = 512,
+                 motion_threshold: float = 0.15,
+                 min_keyframe_interval: int = 2,
+                 use_learned_motion: bool = False):
+        super().__init__()
+        
+        self.motion_threshold = motion_threshold
+        self.min_keyframe_interval = min_keyframe_interval
+        self.use_learned_motion = use_learned_motion
+        
+        self.pose_estimator = LightweightPoseEstimator(
+            in_channels=in_channels,
+            width_mult=pose_width_mult
+        )
+        
+        self.skeleton_extractor = SkeletonFeatureExtractor(
+            num_keypoints=LightweightPoseEstimator.NUM_KEYPOINTS,
+            hidden_dim=skeleton_hidden_dim,
+            output_dim=skeleton_output_dim
+        )
+        
+        self.temporal_encoder = TemporalSkeletonEncoder(
+            input_dim=skeleton_output_dim,
+            hidden_dim=temporal_hidden_dim,
+            output_dim=temporal_output_dim
+        )
+        
+        if use_learned_motion:
+            self.motion_estimator = nn.Sequential(
+                nn.Conv2d(in_channels * 2, 16, 3, stride=2, padding=1),
+                nn.BatchNorm2d(16),
+                nn.ReLU(),
+                nn.Conv2d(16, 32, 3, stride=2, padding=1),
+                nn.BatchNorm2d(32),
+                nn.ReLU(),
+                nn.AdaptiveAvgPool2d(1),
+                nn.Flatten(),
+                nn.Linear(32, 1),
+                nn.Sigmoid()
+            )
+        else:
+            self.motion_estimator = None
+        
+        self._statistics = {
+            'total_frames': 0,
+            'keyframes': 0,
+            'skipped_frames': 0
+        }
+    
+    def reset_statistics(self):
+        self._statistics = {
+            'total_frames': 0,
+            'keyframes': 0,
+            'skipped_frames': 0
+        }
+    
+    def get_statistics(self):
+        stats = self._statistics.copy()
+        if stats['total_frames'] > 0:
+            stats['keyframe_ratio'] = stats['keyframes'] / stats['total_frames']
+        return stats
+    
+    @torch.no_grad()
+    def _estimate_motion(self, frame1: torch.Tensor, frame2: torch.Tensor) -> float:
+        if self.use_learned_motion and self.motion_estimator is not None:
+            self.motion_estimator.eval()
+            x = torch.cat([frame1.unsqueeze(0), frame2.unsqueeze(0)], dim=1)
+            motion = self.motion_estimator(x)
+            return motion.item()
+        else:
+            diff = torch.abs(frame1 - frame2)
+            motion_score = torch.mean(diff).item()
+            return min(1.0, motion_score / 0.3)
+    
+    @torch.no_grad()
+    def _select_keyframes(self, frames: torch.Tensor) -> List[int]:
+        B, T, C, H, W = frames.shape
+        if B != 1:
+            raise ValueError(f"KeyframeAwareSkeletonModule expects batch size 1, got {B}")
+        
+        frames = frames.squeeze(0)
+        
+        keyframe_indices = [0]
+        last_keyframe_idx = 0
+        
+        for i in range(1, T):
+            if i - last_keyframe_idx < self.min_keyframe_interval:
+                continue
+            
+            motion = self._estimate_motion(frames[last_keyframe_idx], frames[i])
+            
+            if motion > self.motion_threshold:
+                keyframe_indices.append(i)
+                last_keyframe_idx = i
+        
+        if keyframe_indices[-1] != T - 1:
+            keyframe_indices.append(T - 1)
+        
+        return keyframe_indices
+    
+    def _interpolate_keypoints(self, 
+                                keyframe_indices: List[int],
+                                keyframe_keypoints: torch.Tensor,
+                                keyframe_confidence: torch.Tensor,
+                                total_frames: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        T = total_frames
+        K = keyframe_keypoints.shape[1]
+        
+        all_keypoints = torch.zeros(T, K, 2, device=keyframe_keypoints.device)
+        all_confidence = torch.zeros(T, K, device=keyframe_keypoints.device)
+        
+        for idx, key_idx in enumerate(keyframe_indices):
+            all_keypoints[key_idx] = keyframe_keypoints[idx]
+            all_confidence[key_idx] = keyframe_confidence[idx]
+        
+        for i in range(len(keyframe_indices) - 1):
+            start_idx = keyframe_indices[i]
+            end_idx = keyframe_indices[i + 1]
+            
+            if end_idx - start_idx <= 1:
+                continue
+            
+            start_kp = keyframe_keypoints[i]
+            end_kp = keyframe_keypoints[i + 1]
+            start_conf = keyframe_confidence[i]
+            end_conf = keyframe_confidence[i + 1]
+            
+            for j in range(start_idx + 1, end_idx):
+                alpha = (j - start_idx) / (end_idx - start_idx)
+                all_keypoints[j] = (1 - alpha) * start_kp + alpha * end_kp
+                all_confidence[j] = (1 - alpha) * start_conf + alpha * end_conf
+        
+        return all_keypoints, all_confidence
+    
+    def forward(self, x: torch.Tensor, return_pose_info: bool = False, 
+                return_keyframe_info: bool = False):
+        B, T, C, H, W = x.shape
+        
+        self._statistics['total_frames'] += T
+        
+        if T <= 2:
+            keyframe_indices = list(range(T))
+        else:
+            keyframe_indices = self._select_keyframes(x)
+        
+        self._statistics['keyframes'] += len(keyframe_indices)
+        self._statistics['skipped_frames'] += (T - len(keyframe_indices))
+        
+        keyframes = x[:, keyframe_indices]
+        B_kf, T_kf, C_kf, H_kf, W_kf = keyframes.shape
+        
+        keyframes_flat = keyframes.view(B_kf * T_kf, C_kf, H_kf, W_kf)
+        
+        keypoints_kf, confidence_kf, heatmaps_kf = self.pose_estimator(keyframes_flat)
+        
+        keypoints_kf = keypoints_kf.view(B_kf, T_kf, -1, 2)
+        confidence_kf = confidence_kf.view(B_kf, T_kf, -1)
+        
+        if T == T_kf:
+            all_keypoints = keypoints_kf
+            all_confidence = confidence_kf
+        else:
+            all_keypoints_list = []
+            all_confidence_list = []
+            
+            for b in range(B):
+                kp_b, conf_b = self._interpolate_keypoints(
+                    keyframe_indices,
+                    keypoints_kf[b],
+                    confidence_kf[b],
+                    T
+                )
+                all_keypoints_list.append(kp_b)
+                all_confidence_list.append(conf_b)
+            
+            all_keypoints = torch.stack(all_keypoints_list, dim=0)
+            all_confidence = torch.stack(all_confidence_list, dim=0)
+        
+        skeleton_features = self.skeleton_extractor(all_keypoints, all_confidence)
+        
+        temporal_features = self.temporal_encoder(skeleton_features)
+        
+        output = [temporal_features]
+        
+        if return_pose_info:
+            pose_info = {
+                'keypoints': all_keypoints,
+                'confidence': all_confidence,
+            }
+            output.append(pose_info)
+        
+        if return_keyframe_info:
+            keyframe_info = {
+                'keyframe_indices': keyframe_indices,
+                'num_keyframes': len(keyframe_indices),
+                'total_frames': T,
+            }
+            if len(output) == 1:
+                output.append(keyframe_info)
+            else:
+                output[1].update(keyframe_info)
+        
+        if len(output) == 1:
+            return output[0]
+        return tuple(output)
+    
+    def get_num_params(self):
+        return sum(p.numel() for p in self.parameters())

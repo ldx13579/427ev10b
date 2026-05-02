@@ -14,13 +14,16 @@ from models.temporal_swin import (
     SwinTransformerBlock3D,
     BasicLayer3D,
     WindowAttention,
-    Mlp
+    Mlp,
+    PatchMerging3D,
+    TemporalPatchMerging
 )
 from models.skeleton_stream import (
     LightweightPoseEstimator,
     SkeletonFeatureExtractor,
     TemporalSkeletonEncoder,
     DualStreamSkeletonModule,
+    KeyframeAwareSkeletonModule,
     InvertedResidual
 )
 from models.cross_attention_fusion import (
@@ -58,10 +61,13 @@ __all__ = [
     'BasicLayer3D',
     'WindowAttention',
     'Mlp',
+    'PatchMerging3D',
+    'TemporalPatchMerging',
     'LightweightPoseEstimator',
     'SkeletonFeatureExtractor',
     'TemporalSkeletonEncoder',
     'DualStreamSkeletonModule',
+    'KeyframeAwareSkeletonModule',
     'InvertedResidual',
     'CrossAttention',
     'CrossAttentionBlock',
